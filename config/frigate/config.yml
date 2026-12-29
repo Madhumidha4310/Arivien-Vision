@@ -9,17 +9,17 @@ mqtt:
   enabled: true
   host: mosquitto
   port: 1883
-  user: "{FRIGATE_MQTT_USER}"
-  password: "{FRIGATE_MQTT_PASSWORD}"
+  user: '{FRIGATE_MQTT_USER}'
+  password: '{FRIGATE_MQTT_PASSWORD}'
 
 # ---------------------------------------------------------------------------
 # Detector. Pick ONE block for the box's hardware.
 # ---------------------------------------------------------------------------
 # Option A, Raspberry Pi 5 + AI HAT+ (Hailo-8 26 TOPS / Hailo-8L 13 TOPS):
+# Codespaces / laptop testing: CPU detector
 detectors:
-  hailo:
-    type: hailo8l          # same type for Hailo-8 and Hailo-8L; model is picked per chip
-    device: PCIe
+  cpu:
+    type: cpu
 
 model:
   width: 320
@@ -82,9 +82,11 @@ cameras:
   bench:
     ffmpeg:
       inputs:
-        - path: rtsp://{FRIGATE_CAM_USER}:{FRIGATE_CAM_PASSWORD}@192.168.1.64:554/Streaming/Channels/102
+        - path:
+            rtsp://{FRIGATE_CAM_USER}:{FRIGATE_CAM_PASSWORD}@192.168.1.64:554/Streaming/Channels/102
           roles: [detect]
-        - path: rtsp://{FRIGATE_CAM_USER}:{FRIGATE_CAM_PASSWORD}@192.168.1.64:554/Streaming/Channels/101
+        - path:
+            rtsp://{FRIGATE_CAM_USER}:{FRIGATE_CAM_PASSWORD}@192.168.1.64:554/Streaming/Channels/101
           roles: [record]
     detect:
       width: 640
@@ -100,9 +102,11 @@ cameras:
   stockroom:
     ffmpeg:
       inputs:
-        - path: rtsp://{FRIGATE_TAPO_USER}:{FRIGATE_TAPO_PASSWORD}@192.168.1.65:554/stream2
+        - path:
+            rtsp://{FRIGATE_TAPO_USER}:{FRIGATE_TAPO_PASSWORD}@192.168.1.65:554/stream2
           roles: [detect]
-        - path: rtsp://{FRIGATE_TAPO_USER}:{FRIGATE_TAPO_PASSWORD}@192.168.1.65:554/stream1
+        - path:
+            rtsp://{FRIGATE_TAPO_USER}:{FRIGATE_TAPO_PASSWORD}@192.168.1.65:554/stream1
           roles: [record]
     detect:
       width: 640
@@ -128,3 +132,16 @@ cameras:
 #         cameras:
 #           bench:
 #             crop: [0.55, 0.30, 0.95, 0.75]
+version: 0.18-0
+
+tls:
+  enabled: false
+
+auth:
+  reset_admin_password: true
+
+tls:
+  enabled: false
+
+auth:
+  reset_admin_password: true

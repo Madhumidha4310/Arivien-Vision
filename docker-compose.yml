@@ -4,7 +4,6 @@
 #   Jetson Orin Nano:          docker compose -f docker-compose.yml -f compose.jetson.yml up -d
 #   Laptop / CPU (PoC):        docker compose up -d
 #   Engine demo, no cameras:   docker compose --profile demo up -d mosquitto arivien simulator
-
 services:
   mosquitto:
     image: eclipse-mosquitto:2
@@ -12,6 +11,8 @@ services:
     volumes:
       - ./config/mosquitto:/mosquitto/config
       - mosquitto-data:/mosquitto/data
+    ports:
+      - "127.0.0.1:1883:1883"
 
   frigate:
     image: ghcr.io/blakeblackshear/frigate:${FRIGATE_TAG:-0.18.4}

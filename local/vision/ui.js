@@ -20,6 +20,48 @@ function toast(t){const e=h('div.toast',t);$('#toasts').append(e);setTimeout(()=
 const oops=e=>toast(e.message);
 
 let S={cameras:[],active:[],history:[],events:[],site:undefined},route='',shown=null,audio=null;
+const browserStreams = new Map();
+
+async function startBrowserCamera(slot, video) {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  try {
+    while (browserStreams.has(slot)) {
+      if (video.readyState >= 2 && video.videoWidth) {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        ctx.drawImage(video, 0, 0);
+        const blob = await new Promise(resolve =>
+          canvas.toBlob(resolve, 'image/jpeg', 0.75));
+        if (blob) {
+          const r = await fetch('/api/cameras/' + slot + '/browser-frame', {
+            method: 'POST',
+            headers: {'Content-Type': 'image/jpeg', 'X-Arivien-Action': '1'},
+            body: blob
+          });
+          if (!r.ok) throw Error('Camera upload failed.');
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  } catch (e) {
+    toast(e.message);
+    stopBrowserCamera(slot);
+  }
+}
+
+function stopBrowserCamera(slot) {
+  const item = browserStreams.get(slot);
+  if (!item) return;
+  browserStreams.delete(slot);
+  item.stream.getTracks().forEach(t => t.stop());
+  item.video.remove();
+}
+
+window.addEventListener('beforeunload', () => {
+  for (const slot of browserStreams.keys()) stopBrowserCamera(slot);
+});
+
 const cam=s=>S.cameras.find(c=>c.slot===s),camName=s=>cam(s)?.name||'Removed camera';
 
 /* ---------------- dialogs */
@@ -292,7 +334,7 @@ function pairTelegram(p){const d=dialog(false,h('h2','Send this to your bot'),h(
 
 /* ---------------- add camera */
 function addCamera(){const body=h('div'),err=h('p.err',{role:'alert'}),end=h('div.end'),tabs=h('div.tabs',{role:'tablist'});let timer=null,brands=[];
-  const T={find:'Find cameras',ip:'Enter an address',webcam:'Webcam',ha:'Home Assistant'},open=(k,...a)=>{clearInterval(timer);err.textContent='';for(const b of tabs.children)b.setAttribute('aria-selected',b.dataset.k===k);views[k](...a)};
+  const T={find:'Find cameras',ip:'Enter an address',webcam:'Webcam',browser:'Browser camera',ha:'Home Assistant'},open=(k,...a)=>{clearInterval(timer);err.textContent='';for(const b of tabs.children)b.setAttribute('aria-selected',b.dataset.k===k);views[k](...a)};
   tabs.append(...Object.entries(T).map(([k,t])=>h('button',{type:'button',role:'tab',onclick:()=>open(k)},t)));[...tabs.children].forEach((b,i)=>b.dataset.k=Object.keys(T)[i]);
   const cancel=()=>h('button',{type:'button',onclick:shut},'Cancel'),finish=async slot=>{shut();await tick();location.hash=slot?'camera/'+slot:'live'};
   const form=(kids,label,run)=>{const b=h('button.main',label);body.replaceChildren(h('form',{onsubmit:async e=>{e.preventDefault();b.disabled=true;err.textContent='';try{await run(b)}catch(x){err.textContent=x.message}b.disabled=false}},...kids,err,h('div.end',cancel(),b)))};
@@ -314,6 +356,31 @@ function addCamera(){const body=h('div'),err=h('p.err',{role:'alert'}),end=h('di
         if(f.url.value.trim())return finish((await post('/api/cameras',{url:f.url.value,name:f.name.value})).slot);if(!f.host.value.trim())throw Error('Enter the address of the camera.');b.textContent='Connecting…';
         try{await choose((await post('/api/find/connect',{host:f.host.value,user:f.user.value,password:f.password.value,brand:make.value,channel:+f.channel.value,sharp:!!sharp.value})).streams,f.name.value)}finally{b.textContent='Connect'}})},
     webcam(){const f={};form([named(f),field(f,'index','Webcam number',{type:'number',min:0,max:9,value:0},'0 is the built-in one. Try 1 or 2 for a USB camera.')],'Add webcam',async()=>finish((await post('/api/cameras',{kind:'webcam',index:+f.index.value,name:f.name.value})).slot))},
+       async browser(){
+         if(!navigator.mediaDevices?.getUserMedia)
+           throw Error('Camera access needs HTTPS or localhost.');
+         const stream=await navigator.mediaDevices.getUserMedia({
+           video:{width:{ideal:1280},height:{ideal:720}},audio:false
+         });
+         try{
+           const slot=(await post('/api/cameras',{
+             kind:'browser',name:'Laptop camera'
+           })).slot;
+           const video=document.createElement('video');
+           video.muted=true;
+           video.playsInline=true;
+           video.srcObject=stream;
+           video.style.cssText='position:fixed;width:1px;height:1px;opacity:0';
+           document.body.append(video);
+           await video.play();
+           browserStreams.set(slot,{stream,video});
+           startBrowserCamera(slot,video);
+           await finish(slot);
+         }catch(e){
+           stream.getTracks().forEach(t=>t.stop());
+           throw e;
+         }
+       },
     ha(){const f={};form([h('p.dim',{style:'margin-bottom:14px'},'For cameras without a video address, such as Ring, Nest or Arlo. Add them to Home Assistant first.'),field(f,'url','Home Assistant address',{value:'http://homeassistant.local:8123'}),field(f,'token','Long-lived access token',{type:'password'},'In Home Assistant: your profile, Security, Long-lived access tokens.')],'Show cameras',async()=>choose((await post('/api/find/ha',{url:f.url.value,token:f.token.value,what:'camera'})).streams))}};
   dialog(false,h('h2','Add camera'),tabs,body).addEventListener('close',()=>clearInterval(timer),{once:true});open('find')}
 let asked=false;

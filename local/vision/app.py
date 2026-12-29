@@ -42,6 +42,41 @@ import health
 import vault
 
 HERE = Path(__file__).parent
+
+
+def engine_auth_headers():
+    """Build Basic Auth headers for the separate Arivien alert engine.
+
+    The Codespaces local-vision process does not automatically inherit values
+    from Docker Compose's .env file, so read the same file as a fallback.
+    """
+    values = {}
+    env_file = HERE.parent.parent / ".env"
+    if env_file.is_file():
+        try:
+            for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip()
+                if value and value[0:1] in ("\"", "'") and value[-1:] == value[0:1]:
+                    value = value[1:-1]
+                values[key] = value
+        except OSError as e:
+            print(f"[vision] could not read engine .env credentials: {e}", flush=True)
+
+    username = os.environ.get("DASHBOARD_USERNAME") or values.get("DASHBOARD_USERNAME") or "admin"
+    password = os.environ.get("DASHBOARD_PASSWORD") or values.get("DASHBOARD_PASSWORD") or ""
+    if not password:
+        # No password configured means the engine's API is intentionally open.
+        return {}
+
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {token}"}
+
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--home", type=Path, default=Path.home() / "arivien-webcam")
 ap.add_argument("--model", type=Path)
@@ -223,6 +258,8 @@ def entry_loop():
 def describe_loop():
     while True:
         alert, img = to_describe.get()
+        if describer is None:
+            continue
         try:
             for _ in range(120):  # it takes up to a minute to load after a start
                 if describer.ready():
@@ -313,6 +350,14 @@ class Camera:
 
     def read(self):
         """Keep only the newest picture, and reconnect for ever if it drops."""
+        if isinstance(self.source, str) and self.source.startswith("browser:"):
+            self.error = "Waiting for browser camera…"
+            while not self.stop.is_set():
+                if time.time() - self.last > 6:
+                    self.online = False
+                    self.error = "Waiting for browser camera frames…"
+                self.stop.wait(0.1)
+            return
         wait = 1
         while not self.stop.is_set():
             try:
@@ -423,8 +468,10 @@ class Camera:
         self.before, self.fps = t, 1 / max(self.every, 1e-3)
 
     def public(self):
-        return dict(slot=self.slot, name=self.name, kind="webcam" if isinstance(self.source, int) else "cctv",
-                    source="Webcam" if isinstance(self.source, int) else "Home Assistant" if self.source.startswith("ha:") else mask_url(self.source),
+        browser = isinstance(self.source, str) and self.source.startswith("browser:")
+        return dict(slot=self.slot, name=self.name,
+                    kind="browser" if browser else "webcam" if isinstance(self.source, int) else "cctv",
+                    source="Browser camera" if browser else "Webcam" if isinstance(self.source, int) else "Home Assistant" if self.source.startswith("ha:") else mask_url(self.source),
                     code=self.code if not self.live() else "D2" if self.fails >= 20 else None,
                     areas=[dict(a.c, id=a.id, guarding=a.guarding(), now=a.now if self.live() else {}, why=a.why,
                                 alert=bool(a.bad["person"] or a.bad["thing"]), today=today(self.slot, a.id)) for a in self.areas],
@@ -464,7 +511,8 @@ def today(slot, area):
 
 def save():
     tmp = CONFIG.with_suffix(".tmp")
-    tmp.write_text(json.dumps([c.saved() for c in cameras.values()], indent=2))
+    tmp.write_text(json.dumps([c.saved() for c in cameras.values()
+                               if not (isinstance(c.source, str) and c.source.startswith("browser:"))], indent=2))
     tmp.replace(CONFIG)
 
 
@@ -565,10 +613,14 @@ def headline(cam, area, what):
 
 def engine_loop():
     """Follow the engine's alerts and keep one picture per new alert."""
-    seen, mark = None, None
+    seen, mark, last_error = None, None, None
     while True:
         try:
-            with urllib.request.urlopen(args.engine + "/api/status", timeout=3) as r:
+            req = urllib.request.Request(
+                args.engine.rstrip("/") + "/api/status",
+                headers=engine_auth_headers(),
+            )
+            with urllib.request.urlopen(req, timeout=3) as r:
                 s = json.load(r)
             ids = {a["id"] for a in s["active"]}
             for a in s["active"]:
@@ -596,8 +648,19 @@ def engine_loop():
             for old in sorted(SNAPS.glob("*.jpg"))[:-300]:
                 old.unlink()
             s["up"] = True
-        except Exception:
+            last_error = None
+        except urllib.error.HTTPError as e:
             s = dict(up=False)
+            message = f"alert engine HTTP {e.code}: {e.reason}"
+            if message != last_error:
+                print(f"[vision] {message}. Check DASHBOARD_USERNAME and DASHBOARD_PASSWORD in the project .env file.", flush=True)
+                last_error = message
+        except Exception as e:
+            s = dict(up=False)
+            message = f"alert engine connection failed: {e}"
+            if message != last_error:
+                print(f"[vision] {message}", flush=True)
+                last_error = message
         globals()["engine"] = s
         time.sleep(0.4)
 
@@ -705,6 +768,22 @@ def frame(slot):
         "Cache-Control": "no-store", "X-Objects": base64.b64encode(json.dumps(objs).encode()).decode()})
 
 
+@web.post("/api/cameras/<int:slot>/browser-frame")
+def browser_frame(slot):
+    c = cameras.get(slot)
+    if not c or not (isinstance(c.source, str) and c.source.startswith("browser:")):
+        return jsonify(error="Browser camera not found."), 404
+    data = request.get_data()
+    if not data or len(data) > 2_000_000:
+        return jsonify(error="Invalid or oversized camera frame."), 400
+    img = cv2.imdecode(__import__("numpy").frombuffer(data, dtype=__import__("numpy").uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return jsonify(error="Could not read the camera frame."), 400
+    c.frame, c.frame_no, c.last = img, c.frame_no + 1, time.time()
+    c.online, c.error, c.code = True, "", None
+    return jsonify(ok=True)
+
+
 @web.get("/snapshots/<name>")
 def snapshot(name):
     return send_from_directory(SNAPS, name)
@@ -718,6 +797,8 @@ def add():
         source = offers.get(str(d["offer"]))
         if not source:
             return jsonify(error="That took too long. Search again."), 400
+    elif d.get("kind") == "browser":
+        source = "browser:" + str(time.time_ns())
     elif d.get("kind") == "webcam":
         source = int(d.get("index", 0))
         if not 0 <= source <= 9:
@@ -953,7 +1034,7 @@ def test_photo():
         cv2.putText(view, text, (x0 + 5, ty - 6), 0, 0.7 * s, (20, 20, 20), max(1, round(1.6 * s)), cv2.LINE_AA)
         objs.append(dict(label=label, name=got and got["name"], taught=bool(got and got["taught"]), score=round(score, 2)))
     jpg = cv2.imencode(".jpg", view, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
-    text = "" if describer.ready() else "MiniCPM is still loading. Try again in a minute."
+    text = "Picture descriptions are unavailable in this Linux Codespace." if describer is None else ("" if describer.ready() else "MiniCPM is still loading. Try again in a minute.")
     try:
         text = text or describer(img, str(request.form.get("question", "")).strip()[:300] or None)
     except Exception as e:
@@ -968,6 +1049,8 @@ def ask(slot):
     q = str(request.get_json().get("question", "")).strip()[:300]
     if not c.live() or c.raw is None:
         return jsonify(error="This camera has no picture right now."), 400
+    if describer is None:
+        return jsonify(error="Picture descriptions are unavailable in this Linux Codespace."), 503
     if not describer.ready():
         return jsonify(error="MiniCPM is still loading. Try again in a minute."), 503
     return jsonify(answer=describer(c.raw.copy(), q and q + " Answer briefly, using only what is visible."))
@@ -1444,7 +1527,12 @@ def clip_file(i, ext):
 
 @web.post("/api/ack")
 def ack():
-    r = urllib.request.Request(args.engine + "/api/ack", method="POST", headers={"X-Arivien-Action": "1"})
+    headers = {"X-Arivien-Action": "1", **engine_auth_headers()}
+    r = urllib.request.Request(
+        args.engine.rstrip("/") + "/api/ack",
+        method="POST",
+        headers=headers,
+    )
     urllib.request.urlopen(r, timeout=5).read()
     return jsonify(ok=True)
 
@@ -1465,6 +1553,8 @@ def load_cameras():
     for d in rows:
         try:
             d["source"] = vault.unlock(d["source"])
+            if isinstance(d["source"], str) and d["source"].startswith("browser:"):
+                continue
         except OSError:  # copied from another PC or Windows user
             print(f"[vision] {d['name']}: saved address cannot be read here. Remove and add it again.", flush=True)
             d["source"], readable = "unreadable", False
@@ -1486,7 +1576,7 @@ if __name__ == "__main__":
     except cv2.error:
         print("[vision] face models missing, people are not recognised. Run install.bat again.", flush=True)
     seeker = Seeker(args.home / "models" / "seek", clip, not args.cpu)
-    describer = MiniCPM(args.home)
+    describer = None
     print("[vision] recognition ready, MiniCPM-V loading", flush=True)
     for job in (name_loop, describe_loop, know_loop, seek_loop, entry_loop):
         threading.Thread(target=job, daemon=True).start()
@@ -1498,4 +1588,4 @@ if __name__ == "__main__":
     threading.Thread(target=watch_loop, daemon=True).start()
     threading.Thread(target=health_loop, daemon=True).start()
     print(f"[vision] live screen: http://localhost:{args.port}", flush=True)
-    serve(web, host="127.0.0.1", port=args.port, threads=16, _quiet=True)
+    serve(web, host="0.0.0.0", port=args.port, threads=16, _quiet=True)
